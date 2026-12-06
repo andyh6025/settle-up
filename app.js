@@ -2,6 +2,12 @@ import { computeBalances, settleUp } from './settle.js';
 
 const STORAGE_KEY = 'settle-up-state';
 
+const AVATAR_COLORS = [
+  '#ef4444', '#f97316', '#10b981', '#0ea5e9',
+  '#6366f1', '#a855f7', '#ec4899', '#14b8a6',
+];
+const CONFETTI_COLORS = ['#6c5ce7', '#ff6bcb', '#feca57', '#1dd1a1', '#48dbfb', '#ff6b6b'];
+
 const els = {
   personForm: document.querySelector('#person-form'),
   nameInput: document.querySelector('#name-input'),
@@ -25,7 +31,14 @@ const els = {
   settleEmpty: document.querySelector('#settle-empty'),
 };
 
+// Canvas used only for the confetti celebration.
+const confettiCanvas = document.createElement('canvas');
+confettiCanvas.className = 'confetti';
+confettiCanvas.setAttribute('aria-hidden', 'true');
+document.body.append(confettiCanvas);
+
 let participantInputs = [];
+let newestId = null; // the item that should "pop" in on the next render
 let state = loadState();
 
 function emptyState() {
@@ -114,12 +127,81 @@ function clearError(element) {
   element.hidden = true;
 }
 
+// A colored circle with the person's first initial. The color comes from the
+// name, so the same person always gets the same color.
+function makeAvatar(name) {
+  const el = document.createElement('span');
+  el.className = 'avatar';
+  el.setAttribute('aria-hidden', 'true');
+  el.textContent = (name.trim()[0] || '?').toUpperCase();
+
+  let hash = 0;
+  for (const ch of name.toLowerCase()) {
+    hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  }
+  el.style.backgroundColor = AVATAR_COLORS[hash % AVATAR_COLORS.length];
+  return el;
+}
+
+function launchConfetti() {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  confettiCanvas.width = width * dpr;
+  confettiCanvas.height = height * dpr;
+
+  const ctx = confettiCanvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const pieces = Array.from({ length: 150 }, () => ({
+    x: width / 2 + (Math.random() - 0.5) * 200,
+    y: height * 0.35,
+    vx: (Math.random() - 0.5) * 14,
+    vy: Math.random() * -12 - 4,
+    size: 6 + Math.random() * 6,
+    color: CONFETTI_COLORS[Math.floor(Math.random() * CONFETTI_COLORS.length)],
+    rotation: Math.random() * Math.PI,
+    spin: (Math.random() - 0.5) * 0.4,
+  }));
+
+  let frame = 0;
+  function tick() {
+    ctx.clearRect(0, 0, width, height);
+
+    for (const p of pieces) {
+      p.vy += 0.35; // gravity
+      p.vx *= 0.99; // air drag
+      p.x += p.vx;
+      p.y += p.vy;
+      p.rotation += p.spin;
+
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rotation);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size * 0.6);
+      ctx.restore();
+    }
+
+    frame += 1;
+    if (frame < 180) {
+      requestAnimationFrame(tick);
+    } else {
+      ctx.clearRect(0, 0, width, height);
+    }
+  }
+  tick();
+}
+
 function renderRoster() {
   els.roster.replaceChildren();
 
   for (const person of state.people) {
     const item = document.createElement('li');
     item.className = 'roster-item';
+    if (person.id === newestId) item.classList.add('is-new');
 
     const name = document.createElement('span');
     name.className = 'roster-name';
@@ -132,7 +214,7 @@ function renderRoster() {
     remove.textContent = 'Remove';
     remove.setAttribute('aria-label', `Remove ${person.name}`);
 
-    item.append(name, remove);
+    item.append(makeAvatar(person.name), name, remove);
     els.roster.append(item);
   }
 
@@ -180,13 +262,17 @@ function renderExpenses() {
   for (const expense of state.expenses) {
     const item = document.createElement('li');
     item.className = 'expense-item';
+    if (expense.isPayment) item.classList.add('is-payment');
+    if (expense.id === newestId) item.classList.add('is-new');
 
     const top = document.createElement('div');
     top.className = 'expense-top';
 
     const description = document.createElement('span');
     description.className = 'expense-desc';
-    description.textContent = expense.description;
+    description.textContent = expense.isPayment
+      ? `\u{1F4B8} ${expense.description}`
+      : expense.description;
 
     const amount = document.createElement('span');
     amount.className = 'expense-amount';
@@ -202,7 +288,9 @@ function renderExpenses() {
 
     const meta = document.createElement('p');
     meta.className = 'expense-meta';
-    meta.textContent = `Paid by ${payerName} · Shared by ${shared}`;
+    meta.textContent = expense.isPayment
+      ? `${payerName} paid back ${shared}`
+      : `Paid by ${payerName} · Shared by ${shared}`;
 
     const remove = document.createElement('button');
     remove.type = 'button';
@@ -224,7 +312,11 @@ function renderBalances() {
   els.balancesEmpty.hidden = hasExpenses;
   if (!hasExpenses) return;
 
-  for (const balance of computeBalances(state.people, state.expenses)) {
+  const balances = computeBalances(state.people, state.expenses);
+  // The biggest balance fills its bar completely; the others scale from it.
+  const biggest = Math.max(1, ...balances.map((b) => Math.abs(b.balanceCents)));
+
+  for (const balance of balances) {
     const item = document.createElement('li');
     item.className = 'balance-item';
 
@@ -238,22 +330,38 @@ function renderBalances() {
     const status = document.createElement('span');
     status.className = 'balance-status';
 
+    const track = document.createElement('div');
+    track.className = 'balance-track';
+    const fill = document.createElement('div');
+    fill.className = 'balance-fill';
+    track.append(fill);
+
     if (balance.balanceCents > 0) {
       amount.classList.add('positive');
+      fill.classList.add('positive');
       amount.textContent = `+${formatCents(balance.balanceCents)}`;
       status.textContent = 'is owed';
     } else if (balance.balanceCents < 0) {
       amount.classList.add('negative');
+      fill.classList.add('negative');
       amount.textContent = `-${formatCents(-balance.balanceCents)}`;
       status.textContent = 'owes';
     } else {
       amount.classList.add('settled');
       amount.textContent = formatCents(0);
-      status.textContent = 'is settled up';
+      status.textContent = 'is settled up \u2728';
     }
 
-    item.append(name, amount, status);
+    item.append(makeAvatar(balance.name), name, amount, status, track);
     els.balancesList.append(item);
+
+    // Set the width one frame later so the bar animates from empty.
+    const percent = (Math.abs(balance.balanceCents) / biggest) * 100;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        fill.style.width = `${percent}%`;
+      });
+    });
   }
 }
 
@@ -267,7 +375,7 @@ function renderSettleUp() {
     els.settleEmpty.textContent =
       state.expenses.length === 0
         ? 'Nothing to settle yet.'
-        : 'All settled up.';
+        : '\u{1F389} All settled up!';
     return;
   }
 
@@ -277,13 +385,28 @@ function renderSettleUp() {
 
     const text = document.createElement('span');
     text.className = 'transfer-text';
-    text.textContent = `${transfer.fromName} pays ${transfer.toName}`;
+    text.append(
+      makeAvatar(transfer.fromName),
+      `${transfer.fromName} pays ${transfer.toName}`
+    );
 
     const amount = document.createElement('span');
     amount.className = 'transfer-amount';
     amount.textContent = formatCents(transfer.amountCents);
 
-    item.append(text, amount);
+    const paid = document.createElement('button');
+    paid.type = 'button';
+    paid.className = 'btn-paid';
+    paid.dataset.from = transfer.fromName;
+    paid.dataset.to = transfer.toName;
+    paid.dataset.cents = String(transfer.amountCents);
+    paid.textContent = 'Mark as paid \u2713';
+    paid.setAttribute(
+      'aria-label',
+      `Mark ${transfer.fromName} paying ${transfer.toName} ${formatCents(transfer.amountCents)} as paid`
+    );
+
+    item.append(text, amount, paid);
     els.settleList.append(item);
   }
 }
@@ -294,6 +417,7 @@ function render() {
   renderExpenses();
   renderBalances();
   renderSettleUp();
+  newestId = null;
 }
 
 function addPerson(rawName) {
@@ -317,7 +441,9 @@ function addPerson(rawName) {
     return;
   }
 
-  state.people.push({ id: makeId(), name });
+  const person = { id: makeId(), name };
+  state.people.push(person);
+  newestId = person.id;
   saveState();
   render();
   clearError(els.nameError);
@@ -374,14 +500,16 @@ function addExpense({ description, amount, payerId, participantIds }) {
     return;
   }
 
-  state.expenses.unshift({
+  const expense = {
     id: makeId(),
     description: cleanDescription,
     amountCents,
     payerId,
     participantIds,
     createdAt: new Date().toISOString(),
-  });
+  };
+  state.expenses.unshift(expense);
+  newestId = expense.id;
 
   saveState();
   clearError(els.expenseError);
@@ -395,6 +523,34 @@ function removeExpense(id) {
   state.expenses = state.expenses.filter((expense) => expense.id !== id);
   saveState();
   render();
+}
+
+// "Mark as paid" is saved as a small expense: the payer covers the full amount
+// and only the person being paid shares it. That cancels out the debt, so the
+// balance math in settle.js doesn't need to change.
+function markPaid(fromName, toName, amountCents) {
+  const from = state.people.find((person) => person.name === fromName);
+  const to = state.people.find((person) => person.name === toName);
+  if (!from || !to || !Number.isSafeInteger(amountCents) || amountCents <= 0) return;
+
+  const payment = {
+    id: makeId(),
+    description: `Payment: ${from.name} \u2192 ${to.name}`,
+    amountCents,
+    payerId: from.id,
+    participantIds: [to.id],
+    isPayment: true,
+    createdAt: new Date().toISOString(),
+  };
+  state.expenses.unshift(payment);
+  newestId = payment.id;
+
+  saveState();
+  render();
+
+  if (settleUp(state.people, state.expenses).length === 0) {
+    launchConfetti();
+  }
 }
 
 els.personForm.addEventListener('submit', (event) => {
@@ -428,7 +584,18 @@ els.expenseForm.addEventListener('submit', (event) => {
 
 els.expenseList.addEventListener('click', (event) => {
   const button = event.target.closest('button[data-id]');
-  if (button) removeExpense(button.dataset.id);
+  if (!button) return;
+
+  // Play the slide-out animation, then actually delete.
+  button.closest('li')?.classList.add('leaving');
+  setTimeout(() => removeExpense(button.dataset.id), 200);
+});
+
+els.settleList.addEventListener('click', (event) => {
+  const button = event.target.closest('button[data-from]');
+  if (button) {
+    markPaid(button.dataset.from, button.dataset.to, Number(button.dataset.cents));
+  }
 });
 
 render();
